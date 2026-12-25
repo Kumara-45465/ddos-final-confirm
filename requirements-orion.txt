@@ -1,0 +1,2 @@
+# Python dependency for streaming ORION 2026 .csv.zst files
+zstandard>=0.22.0

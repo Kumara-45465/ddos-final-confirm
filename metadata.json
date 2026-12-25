@@ -1,0 +1,6 @@
+{
+  "name": "Adaptive RL DDoS Detection System",
+  "description": "Adaptive AI-Enabled DDoS Detection System using Deep Q-Learning (DQN) with reward-penalty feedback and conventional Random Forest baseline comparison.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
