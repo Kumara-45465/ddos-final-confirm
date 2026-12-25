@@ -15,7 +15,12 @@ import type { AdminUser, Incident } from './src/ml/types.ts';
 import { AuthService } from './src/backend/authService.ts';
 import { IncidentService, IncidentError } from './src/backend/incidentService.ts';
 import { FEATURE_NAMES_21 } from './src/ml/preprocessor.ts';
-import { getEnvironmentValidationReport, resolveTrustProxySetting } from './src/backend/envConfig.ts';
+import {
+  getEnvironmentValidationReport,
+  isVercelServerless,
+  resolveRuntimeDataDir,
+  resolveTrustProxySetting,
+} from './src/backend/envConfig.ts';
 import {
   securityHeaders,
   loginRateLimiter,
@@ -43,8 +48,13 @@ const isProduction = process.env.NODE_ENV === 'production';
 app.use(securityHeaders(isProduction));
 
 // Access control runs before any body is parsed or any file is accepted.
-app.use((req: Request, res: Response, next: NextFunction) => {
+app.use(async (req: Request, res: Response, next: NextFunction) => {
   if (!isApiPath(req.path)) return next();
+  try {
+    await ensureBackendInitialized();
+  } catch (err) {
+    return next(err);
+  }
   const safeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
   if (!safeMethod && isCrossOrigin(req)) {
     return res.status(403).json({ error: 'Cross-origin request rejected.' });
@@ -84,7 +94,8 @@ app.use('/api/auth/employee/login', loginRateLimiter());
 app.use(express.json({ limit: '25mb' }));
 
 // Upload directories & multer instances
-const uploadDir = path.resolve(process.cwd(), 'data', 'uploads');
+const runtimeDataDir = resolveRuntimeDataDir();
+const uploadDir = path.join(runtimeDataDir, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
@@ -100,17 +111,29 @@ const avMemoryUpload = multer({
 });
 
 // Singletons
-const db = new SQLiteService('./data');
+const db = new SQLiteService(runtimeDataDir);
 let simService: SimulationService;
 const avEngine = new AntivirusEngine();
 const authService = new AuthService();
 authService.attachEmployeeStore(db);
 const incidents = new IncidentService(db);
 
+let backendInitPromise: Promise<void> | null = null;
+
 async function initBackend() {
   await db.initialize();
   simService = new SimulationService(db);
   console.log('Database, DatasetManager (TSD-DDoS 2026 / Orion 2026), and RL Defense Engine initialized.');
+}
+
+export function ensureBackendInitialized(): Promise<void> {
+  if (!backendInitPromise) {
+    backendInitPromise = initBackend().catch((err) => {
+      backendInitPromise = null;
+      throw err;
+    });
+  }
+  return backendInitPromise;
 }
 
 function getClientIp(req: Request): string {
@@ -319,7 +342,7 @@ app.use((req: Request, res: Response, next) => {
       if (!simService.threatIntel.isProtectedIp(clientIp)) {
         simService
           .killIp(clientIp, `Honeypot Trap Triggered (${url})`, undefined, 'DIRECT', 99)
-          .catch(() => {});
+          .catch(() => { });
       }
     }
 
@@ -364,7 +387,7 @@ app.use((req: Request, res: Response, next) => {
       if (simService && !simService.threatIntel.isProtectedIp(clientIp)) {
         simService
           .killIp(clientIp, `WAF Exploit Intercept: ${event.attackType}`, undefined, 'DIRECT', 96)
-          .catch(() => {});
+          .catch(() => { });
       }
       return res.status(400).json({
         error: 'WAF_MALICIOUS_PAYLOAD_REJECTED',
@@ -706,12 +729,12 @@ registerRoute('post', '/map/probe-ip', async (req: Request, res: Response) => {
       rawSeverity === 'critical'
         ? 'Critical'
         : rawSeverity === 'high'
-        ? 'High'
-        : rawSeverity === 'moderate' || rawSeverity === 'medium'
-        ? 'Moderate'
-        : rawSeverity === 'low'
-        ? 'Low'
-        : 'High';
+          ? 'High'
+          : rawSeverity === 'moderate' || rawSeverity === 'medium'
+            ? 'Moderate'
+            : rawSeverity === 'low'
+              ? 'Low'
+              : 'High';
 
     const plotOnMap = req.body?.plotOnMap !== false;
     let marker: Record<string, any> | null = null;
@@ -1343,7 +1366,7 @@ const handleDatasetUpload = async (req: Request, res: Response) => {
     res.status(400).json({ error: err.message || 'Dataset upload failed validation.' });
   } finally {
     if (tempPath && fs.existsSync(tempPath)) {
-      fs.unlink(tempPath, () => {});
+      fs.unlink(tempPath, () => { });
     }
   }
 };
@@ -2495,11 +2518,18 @@ registerRoute('post', '/distributed-rl/reset', requireAdmin, (req: Request, res:
   }
 });
 
+// Global API/server error handler (always mounted for both standalone and Vercel serverless)
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  console.error(err);
+  const status = Number(err?.status) || (err?.name === 'MulterError' ? 413 : 500);
+  res.status(status).json({ error: status < 500 ? 'Request could not be processed.' : 'Internal server error.' });
+});
+
 // -------------------------------------------------------------
-// Vite Middleware / Static Serving
+// Vite Middleware / Static Serving (Local & Standalone Server)
 // -------------------------------------------------------------
 async function startServer() {
-  await initBackend();
+  await ensureBackendInitialized();
 
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(path.resolve(__dirname, 'dist')));
@@ -2522,15 +2552,13 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    console.error(err);
-    const status = Number(err?.status) || (err?.name === 'MulterError' ? 413 : 500);
-    res.status(status).json({ error: status < 500 ? 'Request could not be processed.' : 'Internal server error.' });
-  });
-
   app.listen(PORT, HOST, () => {
     console.log(`AI-Enabled DDoS Detection & Prevention System running at http://localhost:${PORT} (bound to ${HOST})`);
   });
 }
 
-startServer();
+if (!isVercelServerless()) {
+  startServer();
+}
+
+export default app;

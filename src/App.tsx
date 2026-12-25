@@ -69,16 +69,23 @@ export default function App() {
   const [killedIpsCount, setKilledIpsCount] = useState<number>(0);
 
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
 
   const fetchAuthStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/auth/status', { credentials: 'include' });
-      const data = await res.json();
-      if (data && !data.error) {
-        setAuthStatus(data);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.error) {
+        const msg = data?.error || `SOC server returned HTTP ${res.status} (${res.statusText || 'unexpected response'}).`;
+        setConnectionError(msg);
+        return;
       }
-    } catch {}
+      setConnectionError(null);
+      setAuthStatus(data);
+    } catch (err: any) {
+      setConnectionError(err?.message || 'Unable to reach SOC backend (/api/auth/status).');
+    }
   }, []);
 
   useEffect(() => {
@@ -455,9 +462,24 @@ export default function App() {
               authStatus={authStatus}
             />
           ) : (
-            <div className="min-h-screen flex flex-col items-center justify-center gap-4 text-sm text-slate-400" role="status">
+            <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-4 text-center text-sm text-slate-400" role="status">
               <div className="radar" />
-              Connecting to SOC server...
+              <div>Connecting to SOC server...</div>
+              {connectionError && (
+                <div className="max-w-md space-y-3 rounded-lg border border-red-500/30 bg-red-950/30 p-4 text-xs text-red-200">
+                  <p>{connectionError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConnectionError(null);
+                      fetchAuthStatus();
+                    }}
+                    className="rounded border border-red-400/40 bg-red-500/20 px-3 py-1.5 font-medium text-red-100 hover:bg-red-500/30"
+                  >
+                    Retry Connection
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

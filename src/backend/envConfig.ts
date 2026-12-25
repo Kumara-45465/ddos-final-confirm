@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import dotenv from 'dotenv';
 
@@ -36,11 +37,21 @@ export interface EnvValidationResult {
   }[];
 }
 
+export function isVercelServerless(): boolean {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+}
+
+export function resolveRuntimeDataDir(): string {
+  return isVercelServerless()
+    ? path.join(os.tmpdir(), 'ddos-sentinel-data')
+    : path.resolve(process.cwd(), 'data');
+}
+
 export function resolveTrustProxySetting(rawValue?: string): boolean | number | string {
   const trimmed = (rawValue || '').trim();
   if (!trimmed) {
-    // Cloud Run / hosted reverse-proxy environments set K_SERVICE; trust 1 proxy hop there, otherwise loopback only
-    return process.env.K_SERVICE ? 1 : 'loopback';
+    // Cloud Run / Vercel reverse-proxy environments trust 1 proxy hop; otherwise loopback only
+    return process.env.K_SERVICE || isVercelServerless() ? 1 : 'loopback';
   }
   const lower = trimmed.toLowerCase();
   if (lower === 'false' || lower === '0') return false;
@@ -141,7 +152,11 @@ export function getEnvironmentValidationReport(): EnvValidationResult {
     warnings.push('ABUSEIPDB_API_KEY not configured in .env; external AbuseIPDB lookups will fall back cleanly to local intelligence.');
   }
   if (!adminPass) {
-    warnings.push('ADMIN_PASSCODE not set in .env; first-run Admin Setup UI is active until claimed.');
+    warnings.push(
+      isVercelServerless()
+        ? 'ADMIN_PASSCODE not set in Vercel Environment Variables; configure ADMIN_PASSCODE (8+ chars) to enable administrator sign-in.'
+        : 'ADMIN_PASSCODE not set in .env; first-run Admin Setup UI is active until claimed.'
+    );
   }
 
   let safeGeoDisplay = DEFAULT_GEOIP_URL;

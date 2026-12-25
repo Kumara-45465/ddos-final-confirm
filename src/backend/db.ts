@@ -1,6 +1,8 @@
 import initSqlJs, { Database } from 'sql.js';
+import { createRequire } from 'module';
 import fs from 'fs';
 import path from 'path';
+import { resolveRuntimeDataDir } from './envConfig.ts';
 import type { StoredEmployee } from './authService.ts';
 import {
   EmployeeActivity,
@@ -34,7 +36,7 @@ export class SQLiteService {
   private storageDir: string;
   private isSaving = false;
 
-  constructor(storageDir = './data') {
+  constructor(storageDir = resolveRuntimeDataDir()) {
     this.storageDir = storageDir;
     if (!fs.existsSync(storageDir)) {
       fs.mkdirSync(storageDir, { recursive: true });
@@ -43,7 +45,18 @@ export class SQLiteService {
   }
 
   public async initialize(): Promise<void> {
-    const SQL = await initSqlJs();
+    let wasmPath = path.resolve(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+    if (!fs.existsSync(wasmPath)) {
+      try {
+        const require = createRequire(import.meta.url);
+        wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+      } catch {
+        // Fallback to default sql.js locator
+      }
+    }
+    const SQL = await initSqlJs(
+      fs.existsSync(wasmPath) ? { locateFile: () => wasmPath } : undefined
+    );
     if (fs.existsSync(this.dbPath)) {
       try {
         const fileBuffer = fs.readFileSync(this.dbPath);
@@ -2042,7 +2055,7 @@ export class SQLiteService {
     for (const r of res[0].values) {
       try {
         items.push(JSON.parse(String(r[0])));
-      } catch {}
+      } catch { }
     }
     return items;
   }
@@ -2111,7 +2124,7 @@ export class SQLiteService {
     if (this.db) {
       try {
         this.db.close();
-      } catch {}
+      } catch { }
       this.db = null;
     }
   }

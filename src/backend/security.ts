@@ -75,8 +75,11 @@ export function redactForEmployee(body: unknown): unknown {
 export function isCrossOrigin(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return req.headers['sec-fetch-site'] === 'cross-site'; // curl and scripts send neither
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
   try {
-    return new URL(origin).host !== req.headers.host;
+    return new URL(origin).host !== expectedHost;
   } catch {
     return true;
   }

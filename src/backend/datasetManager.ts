@@ -7,6 +7,7 @@ import AdmZip from 'adm-zip';
 import { DataPreprocessor } from '../ml/preprocessor.ts';
 import { DatasetDescriptor, DatasetSourceName, NetworkFlowRecord } from '../ml/types.ts';
 import { SQLiteService } from './db.ts';
+import { resolveRuntimeDataDir } from './envConfig.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -302,7 +303,7 @@ export class DatasetManager {
     inputDir = process.env.ORION_DATASET_DIR || 'E:/oniondataset',
     perClassCap = 2_000
   ): Promise<{ descriptor: DatasetDescriptor; importSummary: any }> {
-    const outputDir = path.resolve(process.cwd(), 'data', 'orion-2026-sample');
+    const outputDir = path.join(resolveRuntimeDataDir(), 'orion-2026-sample');
     fs.mkdirSync(outputDir, { recursive: true });
     const scriptPath = path.resolve(process.cwd(), 'scripts', 'import_orion_zst.py');
     if (!fs.existsSync(scriptPath)) throw new Error(`ORION importer script not found: ${scriptPath}`);

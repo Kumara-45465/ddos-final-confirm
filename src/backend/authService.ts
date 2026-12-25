@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { resolveRuntimeDataDir } from './envConfig.ts';
 import {
   AdminUser,
   AdminSession,
@@ -63,13 +64,90 @@ export class AuthService {
   private envManaged = false;
   private readonly adminStorePath: string;
   private employees: EmployeeStore | null = null;
+  private revokedTokenHashes: Set<string> = new Set();
   /** Compared against when a username does not exist, so both paths cost one scrypt call. */
   private readonly dummySalt = crypto.randomBytes(16).toString('hex');
   private readonly dummyHash = crypto.randomBytes(64).toString('hex');
 
-  constructor(adminStorePath = path.resolve(process.cwd(), 'data', 'admin-auth.json')) {
+  constructor(adminStorePath = path.join(resolveRuntimeDataDir(), 'admin-auth.json')) {
     this.adminStorePath = adminStorePath;
     this.initAdminFromEnv();
+  }
+
+  private getSessionSigningKey(): Buffer | null {
+    const raw = (process.env.SESSION_SECRET || process.env.ADMIN_PASSCODE || '').trim();
+    if (raw.length < 8) return null;
+    return crypto.createHmac('sha256', 'sentinel-session-signing-v1').update(raw).digest();
+  }
+
+  private signStatelessToken(session: AdminSession): string | null {
+    const key = this.getSessionSigningKey();
+    if (!key) return null;
+    const payload = Buffer.from(
+      JSON.stringify({
+        id: session.user.id,
+        eid: session.user.employeeId,
+        u: session.user.username,
+        dn: session.user.displayName,
+        r: session.user.role,
+        em: session.user.email,
+        iat: session.issuedAt,
+        exp: session.expiresAt,
+        mcp: Boolean(session.mustChangePassword),
+        n: crypto.randomBytes(8).toString('hex'),
+      }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', key).update(payload).digest('base64url');
+    return `SEC2.${payload}.${sig}`;
+  }
+
+  private verifyStatelessToken(token: string): AdminSession | null {
+    if (!token.startsWith('SEC2.')) return null;
+    const key = this.getSessionSigningKey();
+    if (!key) return null;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    if (this.revokedTokenHashes.has(tokenHash)) return null;
+
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, sigB64] = parts;
+    const expectedSig = crypto.createHmac('sha256', key).update(payloadB64).digest();
+    let providedSig: Buffer;
+    try {
+      providedSig = Buffer.from(sigB64, 'base64url');
+    } catch {
+      return null;
+    }
+    if (providedSig.length !== expectedSig.length || !crypto.timingSafeEqual(providedSig, expectedSig)) {
+      return null;
+    }
+
+    try {
+      const data = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+      if (!data || typeof data.exp !== 'number' || data.exp < Date.now()) return null;
+      if (data.r === 'SUPER_ADMIN') {
+        const stored = this.users.get(String(data.u || '').toLowerCase());
+        if (!stored) return null;
+        return {
+          token,
+          user: { ...stored.user },
+          issuedAt: Number(data.iat) || Date.now(),
+          expiresAt: data.exp,
+        };
+      }
+      const record = this.employees?.getEmployeeById(String(data.id || ''));
+      if (!record || !record.active) return null;
+      return {
+        token,
+        user: this.toSessionUser(record),
+        issuedAt: Number(data.iat) || Date.now(),
+        expiresAt: data.exp,
+        mustChangePassword: record.mustChangePassword,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private hashPassword(password: string, salt: string): string {
@@ -189,15 +267,21 @@ export class AuthService {
     return { success: true, session };
   }
 
-  private createSession(user: AdminUser): AdminSession {
-    const token = `SEC-${crypto.randomBytes(32).toString('hex')}`;
+  private createSession(user: AdminUser, mustChangePassword?: boolean): AdminSession {
+    const issuedAt = Date.now();
+    const expiresAt = issuedAt + 12 * 3600 * 1000;
     const session: AdminSession = {
-      token,
+      token: `SEC-${crypto.randomBytes(32).toString('hex')}`,
       user: { ...user },
-      issuedAt: Date.now(),
-      expiresAt: Date.now() + 12 * 3600 * 1000,
+      issuedAt,
+      expiresAt,
+      ...(mustChangePassword !== undefined ? { mustChangePassword } : {}),
     };
-    this.activeSessions.set(token, session);
+    const signedToken = this.signStatelessToken(session);
+    if (signedToken) {
+      session.token = signedToken;
+    }
+    this.activeSessions.set(session.token, session);
     return session;
   }
 
@@ -260,10 +344,13 @@ export class AuthService {
 
   public logout(token?: string, ipAddress = '127.0.0.1'): boolean {
     if (!token) return false;
-    const session = this.activeSessions.get(token);
+    const session = this.getSession(token);
     if (!session) return false;
 
     this.activeSessions.delete(token);
+    if (token.startsWith('SEC2.')) {
+      this.revokedTokenHashes.add(crypto.createHash('sha256').update(token).digest('hex'));
+    }
     if (session.user.role !== 'SUPER_ADMIN') {
       const record = this.employees?.getEmployeeById(session.user.id);
       if (record) this.recordEmployeeActivity(record, 'LOGOUT', 'Signed out.', ipAddress);
@@ -276,7 +363,11 @@ export class AuthService {
 
   public getSession(token?: string): AdminSession | null {
     if (!token) return null;
-    const session = this.activeSessions.get(token);
+    let session = this.activeSessions.get(token) || null;
+    if (!session) {
+      session = this.verifyStatelessToken(token);
+      if (session) this.activeSessions.set(token, session);
+    }
     if (!session) return null;
     if (session.expiresAt < Date.now()) {
       this.activeSessions.delete(token);
@@ -473,8 +564,7 @@ export class AuthService {
     this.failedAttempts.delete(attemptKey);
     const updated = { ...record, lastLoginAt: Date.now() };
     store.saveEmployee(updated);
-    const session = this.createSession(this.toSessionUser(updated));
-    session.mustChangePassword = updated.mustChangePassword;
+    const session = this.createSession(this.toSessionUser(updated), updated.mustChangePassword);
     this.recordEmployeeActivity(updated, 'LOGIN_SUCCESS', `Signed in as ${updated.role}.`, ipAddress);
     this.logAudit('LOGIN_SUCCESS', updated.username, ipAddress, userAgent, 'SUCCESS', `Employee ${updated.employeeId} signed in with ${updated.role} role.`);
     return { success: true, session };
